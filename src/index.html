@@ -9,14 +9,17 @@
   <body>
     <header style="display:flex;justify-content:space-between;align-items:center;">
       <div>
-        <h1>AI Image Chat <span class="badge">All-in-One 8GB</span></h1>
-        <div class="hint">ลากรูปภาพมาวางเพื่อแก้ไข หรือลากไฟล์ .AppImage มาวางเพื่ออัปเดตโปรแกรม</div>
+        <h1>AI Image Chat <span class="badge" id="ver-badge">v0.2.1</span></h1>
+        <div class="hint">ลากรูปภาพมาวางเพื่อแก้ไข หรือกดปุ่มอัปเดต / ลากไฟล์ .AppImage มาวางทับ</div>
       </div>
-      <button id="open-setup" class="btn-sec">⚙️ ตั้งค่าระบบ / โหลดตัวรัน</button>
+      <div style="display:flex;gap:8px;">
+        <button id="check-update-btn" class="btn-sec">🔄 เช็กอัปเดต</button>
+        <button id="open-setup" class="btn-sec">⚙️ ตั้งค่าระบบ</button>
+      </div>
     </header>
 
     <main id="chat-box">
-      <div class="msg bot">สวัสดีครับ! กดปุ่ม "⚙️ ตั้งค่าระบบ" มุมขวาบนเพื่อโหลดตัวรันอัตโนมัติครั้งแรก จากนั้นลากรูปภาพเข้ามาสั่งแก้ไขได้เลยครับ</div>
+      <div class="msg bot">สวัสดีครับ! กดปุ่ม "⚙️ ตั้งค่าระบบ" เพื่อโหลดตัวรันอัตโนมัติ หรือกด "🔄 เช็กอัปเดต" เพื่ออัปเดตแอปจาก GitHub ได้เลยครับ</div>
     </main>
 
     <div id="preview-bar" class="hidden">
@@ -34,19 +37,26 @@
       <div class="modal-card" style="width:520px;">
         <h2>⚙️ ตั้งค่าระบบ (ไม่ต้องลง Ollama / ComfyUI)</h2>
         <div id="setup-status" class="sub" style="margin:12px 0;line-height:1.7;">กำลังตรวจสอบ...</div>
+        <div style="margin:12px 0;padding-top:10px;border-top:1px solid #30303d;">
+          <div class="sub" style="margin-bottom:6px;">GitHub Token (ใส่เฉพาะถ้า Repo เป็น Private — ถ้าเป็น Public เว้นว่างได้):</div>
+          <div style="display:flex;gap:8px;">
+            <input id="token-input" type="password" placeholder="ghp_xxxxxxxxxxxx" style="flex:1;padding:8px;border-radius:6px;border:1px solid #30303d;background:#121216;color:#fff;" />
+            <button id="save-token-btn" class="btn-sec">บันทึก</button>
+          </div>
+        </div>
         <div id="install-log" class="sub" style="color:#4ade80;margin-bottom:12px;"></div>
         <div class="modal-actions">
           <button id="close-setup" class="btn-sec">ปิด</button>
-          <button id="install-btn" class="btn-pri">⬇️ โหลดตัวรันอัตโนมัติ (Vulkan)</button>
+          <button id="install-btn" class="btn-pri">⬇️ โหลดตัวรันอัตโนมัติ</button>
         </div>
       </div>
     </div>
 
     <div id="update-modal" class="modal hidden">
       <div class="modal-card">
-        <h2>พบไฟล์อัปเดตเวอร์ชันใหม่</h2>
+        <h2 id="update-title">พบไฟล์อัปเดตเวอร์ชันใหม่</h2>
         <p id="update-file-label"></p>
-        <p class="sub">ระบบจะอัปเดตทับตัวโปรแกรมและรีสตาร์ททันที (โมเดล AI จะยังอยู่ครบ)</p>
+        <p class="sub" id="update-sub">ระบบจะอัปเดตทับตัวโปรแกรมและรีสตาร์ททันที (โมเดล AI จะยังอยู่ครบ)</p>
         <div class="modal-actions">
           <button id="cancel-update" class="btn-sec">ยกเลิก</button>
           <button id="confirm-update" class="btn-pri">อัปเดตทับและรีสตาร์ท</button>
