@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>My AI Image Chat</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header>
+      <h1>AI Image Chat <span class="badge">Local 8GB</span></h1>
+      <div class="hint">ลากรูปภาพมาวางเพื่อแก้ไข หรือลากไฟล์ .AppImage มาวางเพื่ออัปเดตโปรแกรม</div>
+    </header>
+
+    <main id="chat-box">
+      <div class="msg bot">
+        สวัสดีครับ! ลากรูปภาพเข้ามาในหน้าต่างนี้แล้วพิมพ์บอกได้เลยว่าอยากเปลี่ยนชุด สีหน้า หรือท่าทางแบบไหนครับ
+      </div>
+    </main>
+
+    <div id="preview-bar" class="hidden">
+      <img id="preview-img" src="" alt="preview" />
+      <span id="preview-name"></span>
+      <button id="clear-img">✕</button>
+    </div>
+
+    <footer>
+      <input id="prompt-input" type="text" placeholder="พิมพ์คำสั่งภาษาไทย เช่น เปลี่ยนเสื้อเป็นแจ็กเก็ตหนังสีดำ..." />
+      <button id="send-btn">ส่งคำสั่ง</button>
+    </footer>
+
+    <div id="update-modal" class="modal hidden">
+      <div class="modal-card">
+        <h2>พบไฟล์อัปเดตเวอร์ชันใหม่</h2>
+        <p id="update-file-label"></p>
+        <p class="sub">ระบบจะอัปเดตทับตัวโปรแกรมและรีสตาร์ททันที (โมเดล AI จะยังอยู่ครบ)</p>
+        <div class="modal-actions">
+          <button id="cancel-update" class="btn-sec">ยกเลิก</button>
+          <button id="confirm-update" class="btn-pri">อัปเดตทับและรีสตาร์ท</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="main.js"></script>
+  </body>
+</html>
