@@ -7,15 +7,16 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <header>
-      <h1>AI Image Chat <span class="badge">Local 8GB</span></h1>
-      <div class="hint">ลากรูปภาพมาวางเพื่อแก้ไข หรือลากไฟล์ .AppImage มาวางเพื่ออัปเดตโปรแกรม</div>
+    <header style="display:flex;justify-content:space-between;align-items:center;">
+      <div>
+        <h1>AI Image Chat <span class="badge">All-in-One 8GB</span></h1>
+        <div class="hint">ลากรูปภาพมาวางเพื่อแก้ไข หรือลากไฟล์ .AppImage มาวางเพื่ออัปเดตโปรแกรม</div>
+      </div>
+      <button id="open-setup" class="btn-sec">⚙️ ตั้งค่าระบบ / โหลดตัวรัน</button>
     </header>
 
     <main id="chat-box">
-      <div class="msg bot">
-        สวัสดีครับ! ลากรูปภาพเข้ามาในหน้าต่างนี้แล้วพิมพ์บอกได้เลยว่าอยากเปลี่ยนชุด สีหน้า หรือท่าทางแบบไหนครับ
-      </div>
+      <div class="msg bot">สวัสดีครับ! กดปุ่ม "⚙️ ตั้งค่าระบบ" มุมขวาบนเพื่อโหลดตัวรันอัตโนมัติครั้งแรก จากนั้นลากรูปภาพเข้ามาสั่งแก้ไขได้เลยครับ</div>
     </main>
 
     <div id="preview-bar" class="hidden">
@@ -25,9 +26,21 @@
     </div>
 
     <footer>
-      <input id="prompt-input" type="text" placeholder="พิมพ์คำสั่งภาษาไทย เช่น เปลี่ยนเสื้อเป็นแจ็กเก็ตหนังสีดำ..." />
+      <input id="prompt-input" type="text" placeholder="พิมพ์คำสั่งภาษาไทย เช่น เปลี่ยนเสื้อเป็นแจ็กเก็ตหนังสีดำ ให้ยิ้มนิดๆ..." />
       <button id="send-btn">ส่งคำสั่ง</button>
     </footer>
+
+    <div id="setup-modal" class="modal hidden">
+      <div class="modal-card" style="width:520px;">
+        <h2>⚙️ ตั้งค่าระบบ (ไม่ต้องลง Ollama / ComfyUI)</h2>
+        <div id="setup-status" class="sub" style="margin:12px 0;line-height:1.7;">กำลังตรวจสอบ...</div>
+        <div id="install-log" class="sub" style="color:#4ade80;margin-bottom:12px;"></div>
+        <div class="modal-actions">
+          <button id="close-setup" class="btn-sec">ปิด</button>
+          <button id="install-btn" class="btn-pri">⬇️ โหลดตัวรันอัตโนมัติ (Vulkan)</button>
+        </div>
+      </div>
+    </div>
 
     <div id="update-modal" class="modal hidden">
       <div class="modal-card">
@@ -40,7 +53,6 @@
         </div>
       </div>
     </div>
-
     <script src="main.js"></script>
   </body>
 </html>
