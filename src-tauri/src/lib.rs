@@ -1,4 +1,5 @@
 use base64::{engine::general_purpose, Engine as _};
+use reqwest::header::{ACCEPT, AUTHORIZATION};
 use serde::Serialize;
 use serde_json::Value;
 use std::env;
@@ -10,9 +11,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+const DEFAULT_REPO: &str = "kfitiongamernoob-create/my-ai-chat";
+
 fn app_data_dir() -> PathBuf {
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".local/share/MyAIChat")
+}
+
+fn read_saved_token() -> Option<String> {
+    let path = app_data_dir().join("github_token.txt");
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn find_binary(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -44,13 +55,46 @@ fn find_first_file(dir: &Path, keyword: &str, ext: &str) -> Option<PathBuf> {
     None
 }
 
+fn replace_and_restart(new_file_path: &Path) -> Result<(), String> {
+    let current_app_path = match env::var("APPIMAGE") {
+        Ok(path) => PathBuf::from(path),
+        Err(_) => env::current_exe().map_err(|e| e.to_string())?,
+    };
+    let tmp_path = current_app_path.with_extension("AppImage.new");
+    fs::copy(new_file_path, &tmp_path).map_err(|e| format!("คัดลอกไฟล์ใหม่ไม่สำเร็จ: {}", e))?;
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(&tmp_path).map_err(|e| e.to_string())?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp_path, perms).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp_path, &current_app_path)
+        .map_err(|e| format!("อัปเดตทับไม่สำเร็จ: {}", e))?;
+    Command::new(&current_app_path)
+        .spawn()
+        .map_err(|e| format!("เปิดเวอร์ชันใหม่ไม่สำเร็จ: {}", e))?;
+    std::process::exit(0);
+}
+
 #[derive(Serialize)]
 struct SetupStatus {
     has_llama: bool,
     has_sd: bool,
     has_llm_model: bool,
     has_edit_model: bool,
+    has_token: bool,
     models_dir: String,
+    app_version: String,
+}
+
+#[derive(Serialize)]
+struct UpdateInfo {
+    current_version: String,
+    latest_version: String,
+    has_update: bool,
+    asset_name: String,
+    download_url: String,
+    use_api_asset: bool,
 }
 
 #[derive(Serialize)]
@@ -61,7 +105,7 @@ struct EditResult {
 }
 
 #[tauri::command]
-fn check_setup() -> SetupStatus {
+fn check_setup(app: tauri::AppHandle) -> SetupStatus {
     let base = app_data_dir();
     let bin_dir = base.join("bin");
     let models_dir = base.join("models");
@@ -73,11 +117,109 @@ fn check_setup() -> SetupStatus {
         has_sd: find_binary(&bin_dir, "sd-cli").is_some(),
         has_llm_model: find_first_file(&models_dir, "chat", ".gguf").is_some(),
         has_edit_model: find_first_file(&models_dir, "qwen_image", ".gguf").is_some(),
+        has_token: read_saved_token().is_some(),
         models_dir: models_dir.to_string_lossy().to_string(),
+        app_version: app.package_info().version.to_string(),
     }
 }
 
-async fn download_github_asset(repo: &str, must_contain: &[&str], out_dir: &Path) -> Result<String, String> {
+#[tauri::command]
+fn save_github_token(token: String) -> Result<String, String> {
+    let base = app_data_dir();
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let path = base.join("github_token.txt");
+    let clean = token.trim();
+    if clean.is_empty() {
+        let _ = fs::remove_file(&path);
+        Ok("ลบ GitHub Token แล้ว (ใช้โหมด Public)".to_string())
+    } else {
+        fs::write(&path, clean).map_err(|e| e.to_string())?;
+        Ok("บันทึก GitHub Token เรียบร้อยแล้ว".to_string())
+    }
+}
+
+#[tauri::command]
+async fn check_app_update(app: tauri::AppHandle) -> Result<UpdateInfo, String> {
+    let current = app.package_info().version.to_string();
+    let token = read_saved_token();
+
+    let client = reqwest::Client::builder()
+        .user_agent("MyAIChat-Updater/0.2")
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", DEFAULT_REPO);
+    let mut req = client.get(&api_url);
+    if let Some(ref t) = token {
+        req = req.header(AUTHORIZATION, format!("Bearer {}", t));
+    }
+
+    let res = req.send().await.map_err(|e| format!("เชื่อมต่อ GitHub ไม่ได้: {}", e))?;
+    if !res.status().is_success() {
+        return Err(format!(
+            "เช็กอัปเดตไม่ได้ (HTTP {}) — ถ้า Repo เป็น Private กรุณาใส่ GitHub Token ในหน้าตั้งค่าระบบก่อนครับ",
+            res.status()
+        ));
+    }
+
+    let release: Value = res.json().await.map_err(|e| e.to_string())?;
+    let tag = release["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+    let assets = release["assets"].as_array().ok_or("ไม่พบไฟล์ใน Release ล่าสุด")?;
+
+    let asset = assets
+        .iter()
+        .find(|a| a["name"].as_str().unwrap_or("").to_lowercase().ends_with(".appimage"))
+        .ok_or("ยังไม่มีไฟล์ .AppImage ใน Release ล่าสุด (อาจกำลัง Build อยู่)")?;
+
+    let asset_name = asset["name"].as_str().unwrap_or("MyAIChat.AppImage").to_string();
+    let use_api_asset = token.is_some();
+    let download_url = if use_api_asset {
+        asset["url"].as_str().unwrap_or("").to_string()
+    } else {
+        asset["browser_download_url"].as_str().unwrap_or("").to_string()
+    };
+
+    Ok(UpdateInfo {
+        has_update: !tag.is_empty() && tag != current,
+        current_version: current,
+        latest_version: tag,
+        asset_name,
+        download_url,
+        use_api_asset,
+    })
+}
+
+#[tauri::command]
+async fn download_and_self_update(download_url: String, use_api_asset: bool) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .user_agent("MyAIChat-Updater/0.2")
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut req = client.get(&download_url);
+    if use_api_asset {
+        if let Some(t) = read_saved_token() {
+            req = req
+                .header(AUTHORIZATION, format!("Bearer {}", t))
+                .header(ACCEPT, "application/octet-stream");
+        }
+    }
+
+    let res = req.send().await.map_err(|e| format!("ดาวน์โหลดไฟล์อัปเดตไม่สำเร็จ: {}", e))?;
+    if !res.status().is_success() {
+        return Err(format!("ดาวน์โหลดไม่สำเร็จ (HTTP {})", res.status()));
+    }
+
+    let bytes = res.bytes().await.map_err(|e| e.to_string())?;
+    let dl_path = app_data_dir().join("update_download.AppImage");
+    fs::write(&dl_path, &bytes).map_err(|e| e.to_string())?;
+
+    replace_and_restart(&dl_path)
+}
+
+async fn download_github_asset(repo: &str, patterns: &[&[&str]], out_dir: &Path) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .user_agent("MyAIChat-App/0.2")
         .timeout(Duration::from_secs(600))
@@ -95,14 +237,19 @@ async fn download_github_asset(repo: &str, must_contain: &[&str], out_dir: &Path
         .map_err(|e| e.to_string())?;
 
     let assets = release["assets"].as_array().ok_or("ไม่พบไฟล์ดาวน์โหลดใน Release")?;
-    let asset = assets
-        .iter()
-        .find(|a| {
+    let mut matched = None;
+    for keys in patterns {
+        if let Some(a) = assets.iter().find(|a| {
             let name = a["name"].as_str().unwrap_or("").to_lowercase();
-            must_contain.iter().all(|k| name.contains(k)) && (name.ends_with(".zip") || name.ends_with(".tar.gz"))
-        })
-        .ok_or_else(|| format!("ไม่พบไฟล์ Linux Vulkan ของ {}", repo))?;
+            keys.iter().all(|k| name.contains(k))
+                && (name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".tar.xz"))
+        }) {
+            matched = Some(a);
+            break;
+        }
+    }
 
+    let asset = matched.ok_or_else(|| format!("ไม่พบไฟล์ Linux ที่รองรับของ {}", repo))?;
     let name = asset["name"].as_str().unwrap_or("archive.zip");
     let dl_url = asset["browser_download_url"].as_str().ok_or("ไม่พบลิงก์ดาวน์โหลด")?;
 
@@ -121,9 +268,9 @@ async fn download_github_asset(repo: &str, must_contain: &[&str], out_dir: &Path
     let status = if name.ends_with(".zip") {
         Command::new("unzip").args(["-o", "-q"]).arg(&archive_path).arg("-d").arg(out_dir).status()
     } else {
-        Command::new("tar").args(["-xzf"]).arg(&archive_path).arg("-C").arg(out_dir).status()
+        Command::new("tar").args(["-xf"]).arg(&archive_path).arg("-C").arg(out_dir).status()
     }
-    .map_err(|e| format!("แตกไฟล์ {} ไม่สำเร็จ (เช็กว่ามี unzip/tar ไหม): {}", name, e))?;
+    .map_err(|e| format!("แตกไฟล์ {} ไม่สำเร็จ: {}", name, e))?;
 
     let _ = fs::remove_file(&archive_path);
     if !status.success() {
@@ -143,11 +290,21 @@ async fn install_engines() -> Result<String, String> {
     let mut logs = Vec::new();
 
     if find_binary(&bin_dir, "llama-cli").is_none() {
-        let f = download_github_asset("ggml-org/llama.cpp", &["ubuntu", "vulkan", "x64"], &llama_dir).await?;
+        let f = download_github_asset(
+            "ggml-org/llama.cpp",
+            &[&["ubuntu", "vulkan", "x64"], &["ubuntu", "x64"], &["linux", "x64"]],
+            &llama_dir,
+        )
+        .await?;
         logs.push(format!("ติดตั้ง llama-cli สำเร็จ ({})", f));
     }
     if find_binary(&bin_dir, "sd-cli").is_none() {
-        let f = download_github_asset("leejet/stable-diffusion.cpp", &["linux", "x86_64", "vulkan"], &sd_dir).await?;
+        let f = download_github_asset(
+            "leejet/stable-diffusion.cpp",
+            &[&["linux", "x86_64", "vulkan"], &["linux", "vulkan"], &["linux", "x86_64"]],
+            &sd_dir,
+        )
+        .await?;
         logs.push(format!("ติดตั้ง sd-cli สำเร็จ ({})", f));
     }
 
@@ -194,21 +351,7 @@ fn save_output_image(source_path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn self_update_linux(new_file_path: String) -> Result<(), String> {
-    let current_app_path = match env::var("APPIMAGE") {
-        Ok(path) => PathBuf::from(path),
-        Err(_) => env::current_exe().map_err(|e| e.to_string())?,
-    };
-    let tmp_path = current_app_path.with_extension("AppImage.new");
-    fs::copy(&new_file_path, &tmp_path).map_err(|e| format!("คัดลอกไฟล์ใหม่ไม่สำเร็จ: {}", e))?;
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&tmp_path).map_err(|e| e.to_string())?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmp_path, perms).map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp_path, &current_app_path).map_err(|e| format!("อัปเดตทับไม่สำเร็จ: {}", e))?;
-    Command::new(&current_app_path).spawn().map_err(|e| format!("เปิดเวอร์ชันใหม่ไม่สำเร็จ: {}", e))?;
-    std::process::exit(0);
+    replace_and_restart(Path::new(&new_file_path))
 }
 
 #[tauri::command]
@@ -237,7 +380,7 @@ async fn edit_image(image_path: String, user_prompt: String) -> Result<EditResul
             if let Ok(output) = cmd
                 .args(["-m"])
                 .arg(&chat_model)
-                .args(["-p", &sys_prompt, "-n", "96", "--no-display-prompt", "--simple-io", "-ngl", "99"])
+                .args(["-p", &sys_prompt, "-n", "96", "--no-display-prompt", "--simple-io"])
                 .output()
             {
                 let translated = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -300,6 +443,9 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             check_setup,
+            save_github_token,
+            check_app_update,
+            download_and_self_update,
             install_engines,
             read_image_preview,
             save_output_image,
