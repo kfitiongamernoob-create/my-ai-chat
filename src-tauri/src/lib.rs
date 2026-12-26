@@ -1,29 +1,195 @@
 use base64::{engine::general_purpose, Engine as _};
-use reqwest::multipart;
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+fn app_data_dir() -> PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".local/share/MyAIChat")
+}
+
+fn find_binary(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_binary(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_first_file(dir: &Path, keyword: &str, ext: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let fname = path.file_name()?.to_str()?.to_lowercase();
+            if fname.contains(&keyword.to_lowercase()) && fname.ends_with(ext) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Serialize)]
+struct SetupStatus {
+    has_llama: bool,
+    has_sd: bool,
+    has_llm_model: bool,
+    has_edit_model: bool,
+    models_dir: String,
+}
+
+#[derive(Serialize)]
+struct EditResult {
+    english_prompt: String,
+    output_path: String,
+    image_base64: String,
+}
+
+#[tauri::command]
+fn check_setup() -> SetupStatus {
+    let base = app_data_dir();
+    let bin_dir = base.join("bin");
+    let models_dir = base.join("models");
+    let _ = fs::create_dir_all(&bin_dir);
+    let _ = fs::create_dir_all(&models_dir);
+
+    SetupStatus {
+        has_llama: find_binary(&bin_dir, "llama-cli").is_some(),
+        has_sd: find_binary(&bin_dir, "sd-cli").is_some(),
+        has_llm_model: find_first_file(&models_dir, "chat", ".gguf").is_some(),
+        has_edit_model: find_first_file(&models_dir, "qwen_image", ".gguf").is_some(),
+        models_dir: models_dir.to_string_lossy().to_string(),
+    }
+}
+
+async fn download_github_asset(repo: &str, must_contain: &[&str], out_dir: &Path) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .user_agent("MyAIChat-App/0.2")
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let release: Value = client
+        .get(&api_url)
+        .send()
+        .await
+        .map_err(|e| format!("เช็กเวอร์ชัน {} ไม่ได้: {}", repo, e))?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let assets = release["assets"].as_array().ok_or("ไม่พบไฟล์ดาวน์โหลดใน Release")?;
+    let asset = assets
+        .iter()
+        .find(|a| {
+            let name = a["name"].as_str().unwrap_or("").to_lowercase();
+            must_contain.iter().all(|k| name.contains(k)) && (name.ends_with(".zip") || name.ends_with(".tar.gz"))
+        })
+        .ok_or_else(|| format!("ไม่พบไฟล์ Linux Vulkan ของ {}", repo))?;
+
+    let name = asset["name"].as_str().unwrap_or("archive.zip");
+    let dl_url = asset["browser_download_url"].as_str().ok_or("ไม่พบลิงก์ดาวน์โหลด")?;
+
+    let bytes = client
+        .get(dl_url)
+        .send()
+        .await
+        .map_err(|e| format!("ดาวน์โหลด {} ไม่สำเร็จ: {}", name, e))?
+        .bytes()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let archive_path = out_dir.join(name);
+    fs::write(&archive_path, &bytes).map_err(|e| e.to_string())?;
+
+    let status = if name.ends_with(".zip") {
+        Command::new("unzip").args(["-o", "-q"]).arg(&archive_path).arg("-d").arg(out_dir).status()
+    } else {
+        Command::new("tar").args(["-xzf"]).arg(&archive_path).arg("-C").arg(out_dir).status()
+    }
+    .map_err(|e| format!("แตกไฟล์ {} ไม่สำเร็จ (เช็กว่ามี unzip/tar ไหม): {}", name, e))?;
+
+    let _ = fs::remove_file(&archive_path);
+    if !status.success() {
+        return Err(format!("แตกไฟล์ {} ล้มเหลว", name));
+    }
+    Ok(name.to_string())
+}
+
+#[tauri::command]
+async fn install_engines() -> Result<String, String> {
+    let bin_dir = app_data_dir().join("bin");
+    let llama_dir = bin_dir.join("llama");
+    let sd_dir = bin_dir.join("sd");
+    fs::create_dir_all(&llama_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&sd_dir).map_err(|e| e.to_string())?;
+
+    let mut logs = Vec::new();
+
+    if find_binary(&bin_dir, "llama-cli").is_none() {
+        let f = download_github_asset("ggml-org/llama.cpp", &["ubuntu", "vulkan", "x64"], &llama_dir).await?;
+        logs.push(format!("ติดตั้ง llama-cli สำเร็จ ({})", f));
+    }
+    if find_binary(&bin_dir, "sd-cli").is_none() {
+        let f = download_github_asset("leejet/stable-diffusion.cpp", &["linux", "x86_64", "vulkan"], &sd_dir).await?;
+        logs.push(format!("ติดตั้ง sd-cli สำเร็จ ({})", f));
+    }
+
+    #[cfg(unix)]
+    for bin_name in ["llama-cli", "sd-cli"] {
+        if let Some(p) = find_binary(&bin_dir, bin_name) {
+            if let Ok(meta) = fs::metadata(&p) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&p, perms);
+            }
+        }
+    }
+
+    if logs.is_empty() {
+        Ok("ตัวรันทั้งหมดติดตั้งเรียบร้อยอยู่แล้วครับ".to_string())
+    } else {
+        Ok(logs.join("\n"))
+    }
+}
+
 #[tauri::command]
 fn read_image_preview(image_path: String) -> Result<String, String> {
     let bytes = fs::read(&image_path).map_err(|e| format!("อ่านรูปไม่สำเร็จ: {}", e))?;
-    let ext = PathBuf::from(&image_path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("png")
-        .to_lowercase();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        _ => "image/png",
-    };
+    let ext = PathBuf::from(&image_path).extension().and_then(|s| s.to_str()).unwrap_or("png").to_lowercase();
+    let mime = match ext.as_str() { "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", _ => "image/png" };
     Ok(format!("data:{};base64,{}", mime, general_purpose::STANDARD.encode(bytes)))
+}
+
+#[tauri::command]
+fn save_output_image(source_path: String) -> Result<String, String> {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let pic_dir = PathBuf::from(home).join("Pictures/MyAIChat");
+    fs::create_dir_all(&pic_dir).map_err(|e| e.to_string())?;
+    let fname = PathBuf::from(&source_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("edited.png")
+        .to_string();
+    let dest = pic_dir.join(fname);
+    fs::copy(&source_path, &dest).map_err(|e| format!("บันทึกรูปไม่สำเร็จ: {}", e))?;
+    Ok(dest.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -32,131 +198,111 @@ fn self_update_linux(new_file_path: String) -> Result<(), String> {
         Ok(path) => PathBuf::from(path),
         Err(_) => env::current_exe().map_err(|e| e.to_string())?,
     };
-
     let tmp_path = current_app_path.with_extension("AppImage.new");
     fs::copy(&new_file_path, &tmp_path).map_err(|e| format!("คัดลอกไฟล์ใหม่ไม่สำเร็จ: {}", e))?;
-
     #[cfg(unix)]
     {
         let mut perms = fs::metadata(&tmp_path).map_err(|e| e.to_string())?.permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&tmp_path, perms).map_err(|e| e.to_string())?;
     }
-
-    fs::rename(&tmp_path, &current_app_path)
-        .map_err(|e| format!("อัปเดตทับไม่สำเร็จ: {}", e))?;
-
-    Command::new(&current_app_path)
-        .spawn()
-        .map_err(|e| format!("เปิดเวอร์ชันใหม่ไม่สำเร็จ: {}", e))?;
-
+    fs::rename(&tmp_path, &current_app_path).map_err(|e| format!("อัปเดตทับไม่สำเร็จ: {}", e))?;
+    Command::new(&current_app_path).spawn().map_err(|e| format!("เปิดเวอร์ชันใหม่ไม่สำเร็จ: {}", e))?;
     std::process::exit(0);
 }
 
 #[tauri::command]
-async fn edit_image(
-    image_path: String,
-    user_prompt: String,
-    ollama_url: String,
-    ollama_model: String,
-    comfy_url: String,
-) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| e.to_string())?;
+async fn edit_image(image_path: String, user_prompt: String) -> Result<EditResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let base = app_data_dir();
+        let bin_dir = base.join("bin");
+        let models_dir = base.join("models");
+        let out_dir = base.join("outputs");
+        fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
 
-    // ขั้นที่ 1: แปลคำสั่งภาษาไทยด้วย Local Uncensored LLM และสั่ง keep_alive: 0 เพื่อคืน VRAM 8GB ทันที
-    let sys_instruction = format!(
-        "Translate this image editing request into a short, clear English instruction for an image editing AI. Output ONLY the English prompt.\nRequest: {}",
-        user_prompt
-    );
-    let llm_res = client
-        .post(format!("{}/api/generate", ollama_url.trim_end_matches('/')))
-        .json(&json!({
-            "model": ollama_model,
-            "prompt": sys_instruction,
-            "stream": false,
-            "keep_alive": 0
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("เชื่อมต่อ Ollama ไม่ได้ (เปิด Ollama อยู่ไหมครับ?): {}", e))?;
+        // ขั้นที่ 1: แปลคำสั่งไทยเป็นอังกฤษด้วย llama-cli (ทำงานเสร็จปิดตัวลง คืน VRAM 8GB ทันที)
+        let mut english_prompt = user_prompt.clone();
+        if let (Some(llama_bin), Some(chat_model)) = (
+            find_binary(&bin_dir, "llama-cli"),
+            find_first_file(&models_dir, "chat", ".gguf"),
+        ) {
+            let sys_prompt = format!(
+                "Translate this Thai image editing request into one concise English editing instruction. Output ONLY the English prompt.\nRequest: {}\nEnglish:",
+                user_prompt
+            );
+            let mut cmd = Command::new(&llama_bin);
+            if let Some(parent) = llama_bin.parent() {
+                cmd.env("LD_LIBRARY_PATH", parent);
+            }
+            if let Ok(output) = cmd
+                .args(["-m"])
+                .arg(&chat_model)
+                .args(["-p", &sys_prompt, "-n", "96", "--no-display-prompt", "--simple-io", "-ngl", "99"])
+                .output()
+            {
+                let translated = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !translated.is_empty() {
+                    english_prompt = translated.lines().next().unwrap_or(&translated).trim().to_string();
+                }
+            }
+        }
 
-    let llm_json: Value = llm_res.json().await.map_err(|e| e.to_string())?;
-    let english_prompt = llm_json["response"]
-        .as_str()
-        .unwrap_or(&user_prompt)
-        .trim()
-        .to_string();
+        // ขั้นที่ 2: รัน sd-cli เพื่อแก้ภาพบน 8GB VRAM ด้วย --offload-to-cpu
+        let sd_bin = find_binary(&bin_dir, "sd-cli")
+            .ok_or("ยังไม่ได้ติดตั้งตัวรัน sd-cli กรุณากดปุ่ม 'ตั้งค่าระบบ' มุมขวาบนก่อนครับ")?;
 
-    // ขั้นที่ 2: อัปโหลดรูปต้นฉบับไปที่ ComfyUI
-    let img_bytes = fs::read(&image_path).map_err(|e| format!("อ่านรูปไม่ได้: {}", e))?;
-    let file_name = PathBuf::from(&image_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("input.png")
-        .to_string();
+        let diff_model = find_first_file(&models_dir, "qwen_image", ".gguf")
+            .ok_or_else(|| format!("ไม่พบไฟล์โมเดลแก้ภาพ (qwen_image*.gguf) ในโฟลเดอร์ {}", models_dir.display()))?;
+        let vae_model = find_first_file(&models_dir, "vae", ".safetensors")
+            .ok_or_else(|| format!("ไม่พบไฟล์ VAE (*vae*.safetensors) ในโฟลเดอร์ {}", models_dir.display()))?;
+        let vl_model = find_first_file(&models_dir, "qwen3vl", ".gguf")
+            .ok_or_else(|| format!("ไม่พบไฟล์ Text Encoder (Qwen3VL*.gguf) ในโฟลเดอร์ {}", models_dir.display()))?;
+        let mmproj_model = find_first_file(&models_dir, "mmproj", ".gguf")
+            .ok_or_else(|| format!("ไม่พบไฟล์ Vision (mmproj*.gguf) ในโฟลเดอร์ {}", models_dir.display()))?;
 
-    let part = multipart::Part::bytes(img_bytes).file_name(file_name.clone());
-    let form = multipart::Form::new().part("image", part);
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let out_path = out_dir.join(format!("edit_{}.png", ts));
 
-    let upload_res = client
-        .post(format!("{}/upload/image", comfy_url.trim_end_matches('/')))
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| {
-            format!(
-                "แปลคำสั่งเสร็จแล้ว: \"{}\"\nแต่เชื่อมต่อ ComfyUI ไม่ได้: {}",
-                english_prompt, e
-            )
-        })?;
+        let mut sd_cmd = Command::new(&sd_bin);
+        if let Some(parent) = sd_bin.parent() {
+            sd_cmd.env("LD_LIBRARY_PATH", parent);
+        }
+        let sd_out = sd_cmd
+            .arg("--diffusion-model").arg(&diff_model)
+            .arg("--vae").arg(&vae_model)
+            .arg("--llm").arg(&vl_model)
+            .arg("--llm_vision").arg(&mmproj_model)
+            .arg("-r").arg(&image_path)
+            .arg("-p").arg(&english_prompt)
+            .args(["--offload-to-cpu", "--cfg-scale", "4.0", "--steps", "8", "--seed", "-1"])
+            .arg("-o").arg(&out_path)
+            .output()
+            .map_err(|e| format!("รัน sd-cli ไม่สำเร็จ: {}", e))?;
 
-    let upload_json: Value = upload_res.json().await.map_err(|e| e.to_string())?;
-    let uploaded_name = upload_json["name"].as_str().unwrap_or(&file_name);
+        if !sd_out.status.success() || !out_path.exists() {
+            let err_log = String::from_utf8_lossy(&sd_out.stderr);
+            return Err(format!("สร้างภาพไม่สำเร็จ:\n{}", err_log.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>()));
+        }
 
-    // ขั้นที่ 3: โหลด Workflow JSON จาก ~/.local/share/MyAIChat/edit_workflow.json แล้วส่งยิงงาน
-    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let wf_path = PathBuf::from(home).join(".local/share/MyAIChat/edit_workflow.json");
-
-    if !wf_path.exists() {
-        return Ok(format!(
-            "แปลคำสั่งสำเร็จ: \"{}\"\nอัปโหลดรูปเข้า ComfyUI แล้ว ({})\n\nกรุณานำไฟล์ Workflow (API Format) ไปวางที่: {}",
+        let img_bytes = fs::read(&out_path).map_err(|e| e.to_string())?;
+        Ok(EditResult {
             english_prompt,
-            uploaded_name,
-            wf_path.display()
-        ));
-    }
-
-    let wf_text = fs::read_to_string(&wf_path)
-        .map_err(|e| format!("อ่าน Workflow ไม่ได้: {}", e))?
-        .replace("{{PROMPT}}", &english_prompt.replace('"', "\\\""))
-        .replace("{{IMAGE_NAME}}", uploaded_name);
-
-    let wf_json: Value = serde_json::from_str(&wf_text)
-        .map_err(|e| format!("ไฟล์ edit_workflow.json รูปแบบไม่ถูกต้อง: {}", e))?;
-
-    let prompt_res = client
-        .post(format!("{}/prompt", comfy_url.trim_end_matches('/')))
-        .json(&json!({ "prompt": wf_json }))
-        .send()
-        .await
-        .map_err(|e| format!("ส่งงานเข้า ComfyUI ไม่สำเร็จ: {}", e))?;
-
-    let prompt_json: Value = prompt_res.json().await.map_err(|e| e.to_string())?;
-    Ok(format!(
-        "ส่งงานสร้างภาพแล้ว!\nPrompt: \"{}\"\nComfyUI Prompt ID: {}",
-        english_prompt,
-        prompt_json["prompt_id"].as_str().unwrap_or("unknown")
-    ))
+            output_path: out_path.to_string_lossy().to_string(),
+            image_base64: format!("data:image/png;base64,{}", general_purpose::STANDARD.encode(img_bytes)),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            check_setup,
+            install_engines,
             read_image_preview,
+            save_output_image,
             self_update_linux,
             edit_image
         ])
