@@ -416,4 +416,78 @@ async fn edit_image(image_path: String, user_prompt: String) -> Result<EditResul
                 .args(["-m"])
                 .arg(&chat_model)
                 .args(["-p", &sys_prompt, "-n", "96", "--no-display-prompt", "--simple-io"])
-                .out
+                .output()
+            {
+                let translated = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !translated.is_empty() {
+                    english_prompt = translated.lines().next().unwrap_or(&translated).trim().to_string();
+                }
+            }
+        }
+
+        // ขั้นที่ 2: รัน sd-cli เพื่อแก้ภาพบน 8GB VRAM ด้วย --offload-to-cpu
+        let sd_bin = find_binary(&bin_dir, "sd-cli")
+            .ok_or("ยังไม่ได้ติดตั้งตัวรัน sd-cli กรุณากดปุ่ม 'ตั้งค่าระบบ' มุมขวาบนก่อนครับ")?;
+
+        let diff_model = find_first_file(&models_dir, "qwen_image", ".gguf")
+            .ok_or_else(|| format!("ไม่พบไฟล์โมเดลแก้ภาพ (qwen_image*.gguf) ในโฟลเดอร์ {}", models_dir.display()))?;
+        let vae_model = find_first_file(&models_dir, "vae", ".safetensors")
+            .ok_or_else(|| format!("ไม่พบไฟล์ VAE (*vae*.safetensors) ในโฟลเดอร์ {}", models_dir.display()))?;
+        let vl_model = find_first_file(&models_dir, "qwen3vl", ".gguf")
+            .ok_or_else(|| format!("ไม่พบไฟล์ Text Encoder (Qwen3VL*.gguf) ในโฟลเดอร์ {}", models_dir.display()))?;
+        let mmproj_model = find_first_file(&models_dir, "mmproj", ".gguf")
+            .ok_or_else(|| format!("ไม่พบไฟล์ Vision (mmproj*.gguf) ในโฟลเดอร์ {}", models_dir.display()))?;
+
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let out_path = out_dir.join(format!("edit_{}.png", ts));
+
+        let mut sd_cmd = Command::new(&sd_bin);
+        if let Some(parent) = sd_bin.parent() {
+            sd_cmd.env("LD_LIBRARY_PATH", parent);
+        }
+        let sd_out = sd_cmd
+            .arg("--diffusion-model").arg(&diff_model)
+            .arg("--vae").arg(&vae_model)
+            .arg("--llm").arg(&vl_model)
+            .arg("--llm_vision").arg(&mmproj_model)
+            .arg("-r").arg(&image_path)
+            .arg("-p").arg(&english_prompt)
+            .args(["--offload-to-cpu", "--cfg-scale", "4.0", "--steps", "8", "--seed", "-1"])
+            .arg("-o").arg(&out_path)
+            .output()
+            .map_err(|e| format!("รัน sd-cli ไม่สำเร็จ: {}", e))?;
+
+        if !sd_out.status.success() || !out_path.exists() {
+            let err_log = String::from_utf8_lossy(&sd_out.stderr);
+            return Err(format!("สร้างภาพไม่สำเร็จ:\n{}", err_log.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>()));
+        }
+
+        let img_bytes = fs::read(&out_path).map_err(|e| e.to_string())?;
+        Ok(EditResult {
+            english_prompt,
+            output_path: out_path.to_string_lossy().to_string(),
+            image_base64: format!("data:image/png;base64,{}", general_purpose::STANDARD.encode(img_bytes)),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            check_setup,
+            save_github_token,
+            check_app_update,
+            download_and_self_update,
+            install_engines,
+            read_image_preview,
+            save_output_image,
+            self_update_linux,
+            edit_image
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+// END OF FILE
