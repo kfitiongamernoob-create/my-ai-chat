@@ -12,7 +12,7 @@
         <div class="brand">
           <div class="brand-icon">✦</div>
           <div>
-            <h1>AI Image Studio <span class="badge" id="ver-badge">v0.3.0</span></h1>
+            <h1>AI Image Studio <span class="badge" id="ver-badge">v0.3.3</span></h1>
             <div class="hint">Local 8GB VRAM • ลากรูปมาวางเพื่อแก้ไข หรือกดเช็กอัปเดต</div>
           </div>
         </div>
@@ -30,13 +30,43 @@
       </main>
 
       <div class="composer-wrap">
-        <div id="preview-bar" class="preview-bar hidden">
-          <img id="preview-img" src="" alt="preview" />
-          <div class="preview-meta">
-            <span class="preview-tag">ภาพต้นฉบับ</span>
-            <span id="preview-name"></span>
+        <div class="composer-top-row">
+          <div id="preview-bar" class="preview-bar hidden">
+            <img id="preview-img" src="" alt="preview" />
+            <div class="preview-meta">
+              <span class="preview-tag">ภาพต้นฉบับ</span>
+              <span id="preview-name"></span>
+            </div>
+            <button id="clear-img" class="icon-close" title="ลบรูป">✕</button>
           </div>
-          <button id="clear-img" class="icon-close" title="ลบรูป">✕</button>
+
+          <div class="controls-bar">
+            <label class="ctrl-chip">
+              <span>CFG</span>
+              <select id="cfg-select">
+                <option value="2.5">2.5 (เบา)</option>
+                <option value="3.5" selected>3.5 (แนะนำ)</option>
+                <option value="4.5">4.5 (แรง)</option>
+                <option value="5.5">5.5 (แรงมาก)</option>
+              </select>
+            </label>
+            <label class="ctrl-chip">
+              <span>Steps</span>
+              <select id="steps-select">
+                <option value="6">6 (เร็ว)</option>
+                <option value="8" selected>8 (แนะนำ)</option>
+                <option value="12">12 (ละเอียด)</option>
+                <option value="16">16 (คมชัด)</option>
+              </select>
+            </label>
+            <label class="ctrl-chip">
+              <span>ขนาด</span>
+              <select id="size-select">
+                <option value="512" selected>512×512</option>
+                <option value="768">768×768</option>
+              </select>
+            </label>
+          </div>
         </div>
 
         <footer class="composer">
