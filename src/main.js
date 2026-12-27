@@ -3,10 +3,13 @@ window.addEventListener("DOMContentLoaded", () => {
   let selectedImagePreview = null;
   let pendingUpdatePath = null;
   let pendingOnlineUpdate = null;
+  let activeGenUI = null;
+  let isGenerating = false;
 
   const chatBox = document.getElementById("chat-box");
   const promptInput = document.getElementById("prompt-input");
   const sendBtn = document.getElementById("send-btn");
+  const stopBtn = document.getElementById("stop-btn");
   const previewBar = document.getElementById("preview-bar");
   const previewImg = document.getElementById("preview-img");
   const previewName = document.getElementById("preview-name");
@@ -19,6 +22,21 @@ window.addEventListener("DOMContentLoaded", () => {
   const setupStatus = document.getElementById("setup-status");
   const installLog = document.getElementById("install-log");
   const tokenInput = document.getElementById("token-input");
+
+  function setGeneratingState(running) {
+    isGenerating = running;
+    if (running) {
+      sendBtn?.classList.add("hidden");
+      stopBtn?.classList.remove("hidden");
+      if (stopBtn) {
+        stopBtn.disabled = false;
+        stopBtn.textContent = "⏹ หยุด";
+      }
+    } else {
+      stopBtn?.classList.add("hidden");
+      sendBtn?.classList.remove("hidden");
+    }
+  }
 
   function addMessage(text, role, imgSrc = null) {
     if (!chatBox) return null;
@@ -37,6 +55,42 @@ window.addEventListener("DOMContentLoaded", () => {
     return div;
   }
 
+  function createGeneratingMessage() {
+    const div = document.createElement("div");
+    div.className = "msg bot";
+    div.innerHTML = `
+      <div class="gen-card">
+        <div class="gen-header">
+          <div class="gen-title-wrap">
+            <span class="sparkle-spin">✦</span>
+            <span class="gen-title">กำลังสร้างสรรค์ภาพของคุณ</span>
+          </div>
+          <span class="gen-pct">5%</span>
+        </div>
+        <div class="gen-bar-track">
+          <div class="gen-bar-fill" style="width: 5%"></div>
+        </div>
+        <div class="gen-stage-line">กำลังเตรียมระบบและโหลดตัวแปลคำสั่ง...</div>
+      </div>
+    `;
+    chatBox.appendChild(div);
+    chatBox.scrollTop = chatBox.scrollHeight;
+    return {
+      container: div,
+      pctEl: div.querySelector(".gen-pct"),
+      barEl: div.querySelector(".gen-bar-fill"),
+      stageEl: div.querySelector(".gen-stage-line"),
+    };
+  }
+
+  function updateGenProgress(percent, stage) {
+    if (!activeGenUI) return;
+    const p = Math.max(0, Math.min(100, percent));
+    if (activeGenUI.pctEl) activeGenUI.pctEl.textContent = `${p}%`;
+    if (activeGenUI.barEl) activeGenUI.barEl.style.width = `${p}%`;
+    if (activeGenUI.stageEl && stage) activeGenUI.stageEl.textContent = stage;
+  }
+
   function callBackend(cmd, args = {}) {
     const fn = window.__TAURI__?.core?.invoke;
     if (!fn) {
@@ -45,9 +99,18 @@ window.addEventListener("DOMContentLoaded", () => {
     return fn(cmd, args);
   }
 
-  window.addEventListener("error", (e) => {
-    addMessage("⚠️ JS Error: " + (e.message || e.error), "bot");
-  });
+  // รับ Event ความคืบหน้าแบบ Real-time จาก Rust
+  try {
+    const listenFn = window.__TAURI__?.event?.listen;
+    if (listenFn) {
+      listenFn("gen-progress", (event) => {
+        const data = event.payload;
+        if (data && typeof data.percent === "number") {
+          updateGenProgress(data.percent, data.stage);
+        }
+      });
+    }
+  } catch (_) {}
 
   async function refreshSetup() {
     try {
@@ -69,7 +132,6 @@ window.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // ผูกปุ่มตั้งค่าระบบ
   document.getElementById("open-setup")?.addEventListener("click", async () => {
     if (installLog) installLog.textContent = "";
     setupModal?.classList.remove("hidden");
@@ -102,7 +164,6 @@ window.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // ผูกปุ่มเช็กอัปเดต
   document.getElementById("check-update-btn")?.addEventListener("click", async () => {
     const msg = addMessage("🔄 กำลังเช็กเวอร์ชันใหม่บน GitHub...", "bot");
     try {
@@ -157,7 +218,20 @@ window.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  stopBtn?.addEventListener("click", async () => {
+    if (!isGenerating) return;
+    stopBtn.disabled = true;
+    stopBtn.textContent = "กำลังหยุด...";
+    if (activeGenUI?.stageEl) {
+      activeGenUI.stageEl.textContent = "กำลังสั่งหยุดโมเดลและคืนหน่วยความจำ GPU...";
+    }
+    try {
+      await callBackend("stop_generation");
+    } catch (_) {}
+  });
+
   async function handleSend() {
+    if (isGenerating) return;
     const prompt = (promptInput?.value || "").trim();
     if (!prompt) return;
     if (!selectedImagePath) {
@@ -167,16 +241,18 @@ window.addEventListener("DOMContentLoaded", () => {
 
     addMessage(prompt, "user", selectedImagePreview);
     if (promptInput) promptInput.value = "";
-    const statusMsg = addMessage("⏳ กำลังแปลคำสั่งและสร้างภาพบน GPU 8GB (รอประมาณ 30-60 วินาที)...", "bot");
+    activeGenUI = createGeneratingMessage();
+    setGeneratingState(true);
 
     try {
       const res = await callBackend("edit_image", { imagePath: selectedImagePath, userPrompt: prompt });
-      if (!statusMsg) return;
+      const statusMsg = activeGenUI.container;
+      activeGenUI = null;
       statusMsg.innerHTML = "";
 
       const img = document.createElement("img");
       img.src = res.image_base64;
-      img.style.maxWidth = "380px";
+      img.style.maxWidth = "400px";
       statusMsg.appendChild(img);
 
       const caption = document.createElement("div");
@@ -186,7 +262,7 @@ window.addEventListener("DOMContentLoaded", () => {
       statusMsg.appendChild(caption);
 
       const actions = document.createElement("div");
-      actions.style.cssText = "display:flex;gap:8px;margin-top:10px;";
+      actions.style.cssText = "display:flex;gap:8px;margin-top:12px;";
 
       const saveBtn = document.createElement("button");
       saveBtn.className = "btn-pri";
@@ -198,7 +274,7 @@ window.addEventListener("DOMContentLoaded", () => {
       };
 
       const reuseBtn = document.createElement("button");
-      reuseBtn.className = "btn-sec";
+      reuseBtn.className = "btn-glass";
       reuseBtn.textContent = "✏️ ใช้รูปนี้แก้ต่อ";
       reuseBtn.onclick = () => {
         selectedImagePath = res.output_path;
@@ -213,16 +289,24 @@ window.addEventListener("DOMContentLoaded", () => {
       statusMsg.appendChild(actions);
       chatBox.scrollTop = chatBox.scrollHeight;
     } catch (err) {
-      if (statusMsg) statusMsg.textContent = "เกิดข้อผิดพลาด:\n" + err;
+      if (activeGenUI?.container) {
+        if (String(err).includes("CANCELLED")) {
+          activeGenUI.container.textContent = "⏹ หยุดการสร้างภาพแล้ว (คืนหน่วยความจำ GPU 8GB เรียบร้อย)";
+        } else {
+          activeGenUI.container.textContent = "เกิดข้อผิดพลาด:\n" + err;
+        }
+      }
+      activeGenUI = null;
+    } finally {
+      setGeneratingState(false);
     }
   }
 
   sendBtn?.addEventListener("click", handleSend);
   promptInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") handleSend();
+    if (e.key === "Enter" && !isGenerating) handleSend();
   });
 
-  // ผูกรับเหตุการณ์ลากวางไฟล์แยกไว้ท้ายสุด เพื่อไม่ให้กระทบปุ่มกด
   try {
     const getWebview = window.__TAURI__?.webview?.getCurrentWebview;
     if (getWebview) {
@@ -259,9 +343,7 @@ window.addEventListener("DOMContentLoaded", () => {
         }
       });
     }
-  } catch (err) {
-    addMessage("⚠️ ระบบลากวางไฟล์เริ่มทำงานไม่ได้: " + err, "bot");
-  }
+  } catch (_) {}
 
   refreshSetup();
 });
