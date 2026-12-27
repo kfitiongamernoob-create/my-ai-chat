@@ -454,18 +454,20 @@ fn parse_step_progress(line: &str) -> Option<(u8, String)> {
     }
     let lower = clean.to_lowercase();
     if lower.contains("loading") {
-        return Some((32, "กำลังโหลดโมเดลเข้าหน่วยความจำ GPU 8GB...".to_string()));
+        return Some((32, "กำลังโหลดโมเดลเข้าหน่วยความจำ GPU GTX 1080...".to_string()));
     }
     if lower.contains("decoding") || lower.contains("vae") {
         return Some((92, "กำลังถอดรหัสภาพความละเอียดสูง (VAE)...".to_string()));
     }
-    for token in clean.split_whitespace() {
-        let t = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '/');
-        if let Some((cur_s, tot_s)) = t.split_once('/') {
-            if let (Ok(cur), Ok(tot)) = (cur_s.parse::<u32>(), tot_s.parse::<u32>()) {
-                if tot > 0 && cur <= tot && tot <= 100 {
-                    let pct = (35 + (cur * 55 / tot)).min(90) as u8;
-                    return Some((pct, format!("กำลังสร้างรายละเอียดภาพ (Step {}/{})...", cur, tot)));
+    if lower.contains('|') {
+        for token in clean.split_whitespace() {
+            let t = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '/');
+            if let Some((cur_s, tot_s)) = t.split_once('/') {
+                if let (Ok(cur), Ok(tot)) = (cur_s.parse::<u32>(), tot_s.parse::<u32>()) {
+                    if tot > 0 && cur <= tot && tot <= 30 {
+                        let pct = (35 + (cur * 55 / tot)).min(90) as u8;
+                        return Some((pct, format!("กำลังสร้างรายละเอียดภาพ (Step {}/{})...", cur, tot)));
+                    }
                 }
             }
         }
@@ -527,9 +529,9 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
             return Err("CANCELLED".to_string());
         }
 
-        emit_progress(&app, 25, "คืน VRAM เรียบร้อย — กำลังเริ่มโมเดล Qwen-Image 2.1 Turbo...");
+        emit_progress(&app, 25, "คืน VRAM เรียบร้อย — กำลังเริ่มโมเดลบน GTX 1080...");
 
-        // ขั้นที่ 2: รัน sd-cli เพื่อแก้ภาพบน 8GB VRAM ด้วย --offload-to-cpu
+        // ขั้นที่ 2: รัน sd-cli บน GTX 1080 (8GB VRAM) ด้วยโหมดประหยัดแรมและล็อกขนาดภาพ 512x512
         let sd_bin = find_binary(&bin_dir, "sd-cli")
             .ok_or("ยังไม่ได้ติดตั้งตัวรัน sd-cli กรุณากดปุ่ม 'ตั้งค่าระบบ' มุมขวาบนก่อนครับ")?;
 
@@ -549,6 +551,9 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
         if let Some(parent) = sd_bin.parent() {
             sd_cmd.env("LD_LIBRARY_PATH", parent);
         }
+        // บังคับใช้การ์ดจอตัวที่ 0 (GTX 1080) ไม่ให้หลุดไปใช้ llvmpipe (CPU)
+        sd_cmd.env("GGML_VK_VISIBLE_DEVICES", "0");
+
         let mut child = sd_cmd
             .arg("--diffusion-model").arg(&diff_model)
             .arg("--vae").arg(&vae_model)
@@ -556,7 +561,16 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
             .arg("--llm_vision").arg(&mmproj_model)
             .arg("-r").arg(&image_path)
             .arg("-p").arg(&english_prompt)
-            .args(["--offload-to-cpu", "--cfg-scale", "1.0", "--steps", "8", "--seed", "-1"])
+            .args([
+                "-W", "512",
+                "-H", "512",
+                "--offload-to-cpu",
+                "--vae-tiling",
+                "--diffusion-fa",
+                "--cfg-scale", "1.0",
+                "--steps", "8",
+                "--seed", "-1",
+            ])
             .arg("-o").arg(&out_path)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
