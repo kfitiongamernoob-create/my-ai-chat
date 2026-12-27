@@ -447,6 +447,29 @@ fn self_update_linux(new_file_path: String) -> Result<(), String> {
     replace_and_restart(Path::new(&new_file_path))
 }
 
+fn clean_llama_output(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if lower.contains("loading model")
+            || lower.contains("eof by user")
+            || lower.starts_with("build:")
+            || lower.starts_with("main:")
+            || lower.starts_with("llama_")
+            || lower.starts_with("ggml_")
+            || lower.starts_with("> ")
+            || lower.starts_with("english:")
+        {
+            continue;
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
 fn parse_step_progress(line: &str) -> Option<(u8, String)> {
     let clean = line.trim();
     if clean.is_empty() {
@@ -509,16 +532,23 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
             if let Ok(child) = cmd
                 .args(["-m"])
                 .arg(&chat_model)
-                .args(["-p", &sys_prompt, "-n", "96", "--no-display-prompt", "--simple-io"])
+                .args([
+                    "-p", &sys_prompt,
+                    "-n", "96",
+                    "--no-display-prompt",
+                    "--simple-io",
+                    "--no-cnv",
+                    "--log-disable",
+                ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
             {
                 set_active_pid(&app, Some(child.id()));
                 if let Ok(output) = child.wait_with_output() {
-                    let translated = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !translated.is_empty() {
-                        english_prompt = translated.lines().next().unwrap_or(&translated).trim().to_string();
+                    let raw = String::from_utf8_lossy(&output.stdout);
+                    if let Some(clean) = clean_llama_output(&raw) {
+                        english_prompt = clean;
                     }
                 }
                 set_active_pid(&app, None);
@@ -551,7 +581,6 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
         if let Some(parent) = sd_bin.parent() {
             sd_cmd.env("LD_LIBRARY_PATH", parent);
         }
-        // บังคับใช้การ์ดจอตัวที่ 0 (GTX 1080) ไม่ให้หลุดไปใช้ llvmpipe (CPU)
         sd_cmd.env("GGML_VK_VISIBLE_DEVICES", "0");
 
         let mut child = sd_cmd
