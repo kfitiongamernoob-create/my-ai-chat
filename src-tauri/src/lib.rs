@@ -23,6 +23,13 @@ struct ProcessState {
     cancel_requested: AtomicBool,
 }
 
+fn set_active_pid(app: &tauri::AppHandle, pid: Option<u32>) {
+    let state = app.state::<ProcessState>();
+    if let Ok(mut guard) = state.active_pid.lock() {
+        *guard = pid;
+    };
+}
+
 fn kill_active_process(state: &ProcessState) {
     state.cancel_requested.store(true, Ordering::SeqCst);
     if let Ok(mut guard) = state.active_pid.lock() {
@@ -32,7 +39,7 @@ fn kill_active_process(state: &ProcessState) {
                 let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
             }
         }
-    }
+    };
 }
 
 fn kill_all_owned_processes(state: &ProcessState) {
@@ -505,24 +512,14 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
                 .stderr(Stdio::null())
                 .spawn()
             {
-                {
-                    let state = app.state::<ProcessState>();
-                    if let Ok(mut guard) = state.active_pid.lock() {
-                        *guard = Some(child.id());
-                    }
-                }
+                set_active_pid(&app, Some(child.id()));
                 if let Ok(output) = child.wait_with_output() {
                     let translated = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     if !translated.is_empty() {
                         english_prompt = translated.lines().next().unwrap_or(&translated).trim().to_string();
                     }
                 }
-                {
-                    let state = app.state::<ProcessState>();
-                    if let Ok(mut guard) = state.active_pid.lock() {
-                        *guard = None;
-                    }
-                }
+                set_active_pid(&app, None);
             }
         }
 
@@ -566,12 +563,7 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
             .spawn()
             .map_err(|e| format!("รัน sd-cli ไม่สำเร็จ: {}", e))?;
 
-        {
-            let state = app.state::<ProcessState>();
-            if let Ok(mut guard) = state.active_pid.lock() {
-                *guard = Some(child.id());
-            }
-        }
+        set_active_pid(&app, Some(child.id()));
 
         let mut err_buf = String::new();
         let mut last_pct: u8 = 25;
@@ -599,12 +591,7 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
         }
 
         let status = child.wait().map_err(|e| e.to_string())?;
-        {
-            let state = app.state::<ProcessState>();
-            if let Ok(mut guard) = state.active_pid.lock() {
-                *guard = None;
-            }
-        }
+        set_active_pid(&app, None);
 
         if app.state::<ProcessState>().cancel_requested.load(Ordering::SeqCst) {
             return Err("CANCELLED".to_string());
