@@ -4,14 +4,44 @@ use serde::Serialize;
 use serde_json::Value;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{Emitter, Manager};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 const DEFAULT_REPO: &str = "kfitiongamernoob-create/my-ai-chat";
+
+#[derive(Default)]
+struct ProcessState {
+    active_pid: Mutex<Option<u32>>,
+    cancel_requested: AtomicBool,
+}
+
+fn kill_active_process(state: &ProcessState) {
+    state.cancel_requested.store(true, Ordering::SeqCst);
+    if let Ok(mut guard) = state.active_pid.lock() {
+        if let Some(pid) = guard.take() {
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            }
+        }
+    }
+}
+
+fn kill_all_owned_processes(state: &ProcessState) {
+    kill_active_process(state);
+    #[cfg(unix)]
+    {
+        let _ = Command::new("pkill").args(["-9", "-f", "MyAIChat/bin/"]).status();
+    }
+}
 
 fn app_data_dir() -> PathBuf {
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
@@ -74,6 +104,22 @@ fn replace_and_restart(new_file_path: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("เปิดเวอร์ชันใหม่ไม่สำเร็จ: {}", e))?;
     std::process::exit(0);
+}
+
+#[derive(Serialize, Clone)]
+struct ProgressPayload {
+    percent: u8,
+    stage: String,
+}
+
+fn emit_progress(app: &tauri::AppHandle, percent: u8, stage: &str) {
+    let _ = app.emit(
+        "gen-progress",
+        ProgressPayload {
+            percent,
+            stage: stage.to_string(),
+        },
+    );
 }
 
 #[derive(Serialize)]
@@ -139,12 +185,18 @@ fn save_github_token(token: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn stop_generation(state: tauri::State<'_, ProcessState>) -> Result<String, String> {
+    kill_active_process(&state);
+    Ok("หยุดการทำงานและคืนหน่วยความจำ GPU เรียบร้อยแล้ว".to_string())
+}
+
+#[tauri::command]
 async fn check_app_update(app: tauri::AppHandle) -> Result<UpdateInfo, String> {
     let current = app.package_info().version.to_string();
     let token = read_saved_token();
 
     let client = reqwest::Client::builder()
-        .user_agent("MyAIChat-Updater/0.2")
+        .user_agent("MyAIChat-Updater/0.3")
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
@@ -193,7 +245,7 @@ async fn check_app_update(app: tauri::AppHandle) -> Result<UpdateInfo, String> {
 #[tauri::command]
 async fn download_and_self_update(download_url: String, use_api_asset: bool) -> Result<(), String> {
     let client = reqwest::Client::builder()
-        .user_agent("MyAIChat-Updater/0.2")
+        .user_agent("MyAIChat-Updater/0.3")
         .timeout(Duration::from_secs(600))
         .build()
         .map_err(|e| e.to_string())?;
@@ -221,12 +273,11 @@ async fn download_and_self_update(download_url: String, use_api_asset: bool) -> 
 
 async fn download_github_asset(repo: &str, patterns: &[&[&str]], out_dir: &Path) -> Result<String, String> {
     let client = reqwest::Client::builder()
-        .user_agent("MyAIChat-App/0.2")
+        .user_agent("MyAIChat-App/0.3")
         .timeout(Duration::from_secs(600))
         .build()
         .map_err(|e| e.to_string())?;
 
-    // ดึง 10 Release ล่าสุด เผื่อ Release ใหม่สุดยังคอมไพล์ไฟล์ Linux ไม่เสร็จ
     let api_url = format!("https://api.github.com/repos/{}/releases?per_page=10", repo);
     let mut req = client.get(&api_url);
     if let Some(t) = read_saved_token() {
@@ -389,14 +440,47 @@ fn self_update_linux(new_file_path: String) -> Result<(), String> {
     replace_and_restart(Path::new(&new_file_path))
 }
 
+fn parse_step_progress(line: &str) -> Option<(u8, String)> {
+    let clean = line.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let lower = clean.to_lowercase();
+    if lower.contains("loading") {
+        return Some((32, "กำลังโหลดโมเดลเข้าหน่วยความจำ GPU 8GB...".to_string()));
+    }
+    if lower.contains("decoding") || lower.contains("vae") {
+        return Some((92, "กำลังถอดรหัสภาพความละเอียดสูง (VAE)...".to_string()));
+    }
+    for token in clean.split_whitespace() {
+        let t = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '/');
+        if let Some((cur_s, tot_s)) = t.split_once('/') {
+            if let (Ok(cur), Ok(tot)) = (cur_s.parse::<u32>(), tot_s.parse::<u32>()) {
+                if tot > 0 && cur <= tot && tot <= 100 {
+                    let pct = (35 + (cur * 55 / tot)).min(90) as u8;
+                    return Some((pct, format!("กำลังสร้างรายละเอียดภาพ (Step {}/{})...", cur, tot)));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[tauri::command]
-async fn edit_image(image_path: String, user_prompt: String) -> Result<EditResult, String> {
+async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: String) -> Result<EditResult, String> {
     tokio::task::spawn_blocking(move || {
+        {
+            let state = app.state::<ProcessState>();
+            state.cancel_requested.store(false, Ordering::SeqCst);
+        }
+
         let base = app_data_dir();
         let bin_dir = base.join("bin");
         let models_dir = base.join("models");
         let out_dir = base.join("outputs");
         fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+        emit_progress(&app, 6, "กำลังวิเคราะห์คำสั่งและเตรียมระบบ...");
 
         // ขั้นที่ 1: แปลคำสั่งไทยเป็นอังกฤษด้วย llama-cli (ทำงานเสร็จปิดตัวลง คืน VRAM 8GB ทันที)
         let mut english_prompt = user_prompt.clone();
@@ -404,6 +488,7 @@ async fn edit_image(image_path: String, user_prompt: String) -> Result<EditResul
             find_binary(&bin_dir, "llama-cli"),
             find_first_file(&models_dir, "chat", ".gguf"),
         ) {
+            emit_progress(&app, 14, "กำลังแปลคำสั่งภาษาไทยเป็นอังกฤษ (Uncensored LLM)...");
             let sys_prompt = format!(
                 "Translate this Thai image editing request into one concise English editing instruction. Output ONLY the English prompt.\nRequest: {}\nEnglish:",
                 user_prompt
@@ -412,18 +497,40 @@ async fn edit_image(image_path: String, user_prompt: String) -> Result<EditResul
             if let Some(parent) = llama_bin.parent() {
                 cmd.env("LD_LIBRARY_PATH", parent);
             }
-            if let Ok(output) = cmd
+            if let Ok(child) = cmd
                 .args(["-m"])
                 .arg(&chat_model)
                 .args(["-p", &sys_prompt, "-n", "96", "--no-display-prompt", "--simple-io"])
-                .output()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
             {
-                let translated = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !translated.is_empty() {
-                    english_prompt = translated.lines().next().unwrap_or(&translated).trim().to_string();
+                {
+                    let state = app.state::<ProcessState>();
+                    if let Ok(mut guard) = state.active_pid.lock() {
+                        *guard = Some(child.id());
+                    }
+                }
+                if let Ok(output) = child.wait_with_output() {
+                    let translated = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !translated.is_empty() {
+                        english_prompt = translated.lines().next().unwrap_or(&translated).trim().to_string();
+                    }
+                }
+                {
+                    let state = app.state::<ProcessState>();
+                    if let Ok(mut guard) = state.active_pid.lock() {
+                        *guard = None;
+                    }
                 }
             }
         }
+
+        if app.state::<ProcessState>().cancel_requested.load(Ordering::SeqCst) {
+            return Err("CANCELLED".to_string());
+        }
+
+        emit_progress(&app, 25, "คืน VRAM เรียบร้อย — กำลังเริ่มโมเดล Qwen-Image 2.1 Turbo...");
 
         // ขั้นที่ 2: รัน sd-cli เพื่อแก้ภาพบน 8GB VRAM ด้วย --offload-to-cpu
         let sd_bin = find_binary(&bin_dir, "sd-cli")
@@ -445,24 +552,75 @@ async fn edit_image(image_path: String, user_prompt: String) -> Result<EditResul
         if let Some(parent) = sd_bin.parent() {
             sd_cmd.env("LD_LIBRARY_PATH", parent);
         }
-        let sd_out = sd_cmd
+        let mut child = sd_cmd
             .arg("--diffusion-model").arg(&diff_model)
             .arg("--vae").arg(&vae_model)
             .arg("--llm").arg(&vl_model)
             .arg("--llm_vision").arg(&mmproj_model)
             .arg("-r").arg(&image_path)
             .arg("-p").arg(&english_prompt)
-            .args(["--offload-to-cpu", "--cfg-scale", "4.0", "--steps", "8", "--seed", "-1"])
+            .args(["--offload-to-cpu", "--cfg-scale", "1.0", "--steps", "8", "--seed", "-1"])
             .arg("-o").arg(&out_path)
-            .output()
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("รัน sd-cli ไม่สำเร็จ: {}", e))?;
 
-        if !sd_out.status.success() || !out_path.exists() {
-            let err_log = String::from_utf8_lossy(&sd_out.stderr);
-            return Err(format!("สร้างภาพไม่สำเร็จ:\n{}", err_log.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>()));
+        {
+            let state = app.state::<ProcessState>();
+            if let Ok(mut guard) = state.active_pid.lock() {
+                *guard = Some(child.id());
+            }
         }
 
+        let mut err_buf = String::new();
+        let mut last_pct: u8 = 25;
+        if let Some(mut stderr) = child.stderr.take() {
+            let mut chunk = [0u8; 512];
+            let mut pending = String::new();
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                err_buf.push_str(&text);
+                pending.push_str(&text);
+                while let Some(pos) = pending.find(|c| c == '\r' || c == '\n') {
+                    let line = pending[..pos].to_string();
+                    pending = pending[pos + 1..].to_string();
+                    if let Some((pct, msg)) = parse_step_progress(&line) {
+                        if pct >= last_pct {
+                            last_pct = pct;
+                            emit_progress(&app, pct, &msg);
+                        }
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().map_err(|e| e.to_string())?;
+        {
+            let state = app.state::<ProcessState>();
+            if let Ok(mut guard) = state.active_pid.lock() {
+                *guard = None;
+            }
+        }
+
+        if app.state::<ProcessState>().cancel_requested.load(Ordering::SeqCst) {
+            return Err("CANCELLED".to_string());
+        }
+
+        if !status.success() || !out_path.exists() {
+            return Err(format!(
+                "สร้างภาพไม่สำเร็จ:\n{}",
+                err_buf.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>()
+            ));
+        }
+
+        emit_progress(&app, 97, "กำลังเตรียมแสดงผลรูปภาพ...");
         let img_bytes = fs::read(&out_path).map_err(|e| e.to_string())?;
+        emit_progress(&app, 100, "เสร็จสมบูรณ์");
+
         Ok(EditResult {
             english_prompt,
             output_path: out_path.to_string_lossy().to_string(),
@@ -476,6 +634,13 @@ async fn edit_image(image_path: String, user_prompt: String) -> Result<EditResul
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(ProcessState::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                let state = window.state::<ProcessState>();
+                kill_all_owned_processes(&state);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             check_setup,
             save_github_token,
@@ -485,9 +650,16 @@ pub fn run() {
             read_image_preview,
             save_output_image,
             self_update_linux,
+            stop_generation,
             edit_image
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<ProcessState>();
+                kill_all_owned_processes(&state);
+            }
+        });
 }
 // END OF FILE
