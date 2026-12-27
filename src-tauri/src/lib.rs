@@ -487,7 +487,7 @@ fn parse_step_progress(line: &str) -> Option<(u8, String)> {
             let t = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '/');
             if let Some((cur_s, tot_s)) = t.split_once('/') {
                 if let (Ok(cur), Ok(tot)) = (cur_s.parse::<u32>(), tot_s.parse::<u32>()) {
-                    if tot > 0 && cur <= tot && tot <= 30 {
+                    if tot > 0 && cur <= tot && tot <= 50 {
                         let pct = (35 + (cur * 55 / tot)).min(90) as u8;
                         return Some((pct, format!("กำลังสร้างรายละเอียดภาพ (Step {}/{})...", cur, tot)));
                     }
@@ -499,12 +499,27 @@ fn parse_step_progress(line: &str) -> Option<(u8, String)> {
 }
 
 #[tauri::command]
-async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: String) -> Result<EditResult, String> {
+async fn edit_image(
+    app: tauri::AppHandle,
+    image_path: String,
+    user_prompt: String,
+    cfg_scale: Option<f32>,
+    steps: Option<u32>,
+    size: Option<u32>,
+) -> Result<EditResult, String> {
     tokio::task::spawn_blocking(move || {
         {
             let state = app.state::<ProcessState>();
             state.cancel_requested.store(false, Ordering::SeqCst);
         }
+
+        let cfg_val = cfg_scale.unwrap_or(3.5).clamp(1.0, 10.0);
+        let steps_val = steps.unwrap_or(8).clamp(4, 30);
+        let size_val = size.unwrap_or(512).clamp(256, 1024);
+
+        let cfg_str = format!("{:.1}", cfg_val);
+        let steps_str = steps_val.to_string();
+        let size_str = size_val.to_string();
 
         let base = app_data_dir();
         let bin_dir = base.join("bin");
@@ -561,7 +576,7 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
 
         emit_progress(&app, 25, "คืน VRAM เรียบร้อย — กำลังเริ่มโมเดลบน GTX 1080...");
 
-        // ขั้นที่ 2: รัน sd-cli บน GTX 1080 (8GB VRAM) ด้วยโหมดประหยัดแรมและล็อกขนาดภาพ 512x512
+        // ขั้นที่ 2: รัน sd-cli บน GTX 1080 (8GB VRAM)
         let sd_bin = find_binary(&bin_dir, "sd-cli")
             .ok_or("ยังไม่ได้ติดตั้งตัวรัน sd-cli กรุณากดปุ่ม 'ตั้งค่าระบบ' มุมขวาบนก่อนครับ")?;
 
@@ -591,13 +606,13 @@ async fn edit_image(app: tauri::AppHandle, image_path: String, user_prompt: Stri
             .arg("-r").arg(&image_path)
             .arg("-p").arg(&english_prompt)
             .args([
-                "-W", "512",
-                "-H", "512",
+                "-W", &size_str,
+                "-H", &size_str,
                 "--offload-to-cpu",
                 "--vae-tiling",
-                "--diffusion-fa",
-                "--cfg-scale", "1.0",
-                "--steps", "8",
+                "--attn-type", "off,diffusion=flash",
+                "--cfg-scale", &cfg_str,
+                "--steps", &steps_str,
                 "--seed", "-1",
             ])
             .arg("-o").arg(&out_path)
