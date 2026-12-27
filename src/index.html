@@ -3,50 +3,68 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>My AI Image Chat</title>
+    <title>My AI Image Studio</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <header style="display:flex;justify-content:space-between;align-items:center;">
-      <div>
-        <h1>AI Image Chat <span class="badge" id="ver-badge">v0.2.1</span></h1>
-        <div class="hint">ลากรูปภาพมาวางเพื่อแก้ไข หรือกดปุ่มอัปเดต / ลากไฟล์ .AppImage มาวางทับ</div>
-      </div>
-      <div style="display:flex;gap:8px;">
-        <button id="check-update-btn" class="btn-sec">🔄 เช็กอัปเดต</button>
-        <button id="open-setup" class="btn-sec">⚙️ ตั้งค่าระบบ</button>
-      </div>
-    </header>
-
-    <main id="chat-box">
-      <div class="msg bot">สวัสดีครับ! กดปุ่ม "⚙️ ตั้งค่าระบบ" เพื่อโหลดตัวรันอัตโนมัติ หรือกด "🔄 เช็กอัปเดต" เพื่ออัปเดตแอปจาก GitHub ได้เลยครับ</div>
-    </main>
-
-    <div id="preview-bar" class="hidden">
-      <img id="preview-img" src="" alt="preview" />
-      <span id="preview-name"></span>
-      <button id="clear-img">✕</button>
-    </div>
-
-    <footer>
-      <input id="prompt-input" type="text" placeholder="พิมพ์คำสั่งภาษาไทย เช่น เปลี่ยนเสื้อเป็นแจ็กเก็ตหนังสีดำ ให้ยิ้มนิดๆ..." />
-      <button id="send-btn">ส่งคำสั่ง</button>
-    </footer>
-
-    <div id="setup-modal" class="modal hidden">
-      <div class="modal-card" style="width:520px;">
-        <h2>⚙️ ตั้งค่าระบบ (ไม่ต้องลง Ollama / ComfyUI)</h2>
-        <div id="setup-status" class="sub" style="margin:12px 0;line-height:1.7;">กำลังตรวจสอบ...</div>
-        <div style="margin:12px 0;padding-top:10px;border-top:1px solid #30303d;">
-          <div class="sub" style="margin-bottom:6px;">GitHub Token (ใส่เฉพาะถ้า Repo เป็น Private — ถ้าเป็น Public เว้นว่างได้):</div>
-          <div style="display:flex;gap:8px;">
-            <input id="token-input" type="password" placeholder="ghp_xxxxxxxxxxxx" style="flex:1;padding:8px;border-radius:6px;border:1px solid #30303d;background:#121216;color:#fff;" />
-            <button id="save-token-btn" class="btn-sec">บันทึก</button>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-icon">✦</div>
+          <div>
+            <h1>AI Image Studio <span class="badge" id="ver-badge">v0.3.0</span></h1>
+            <div class="hint">Local 8GB VRAM • ลากรูปมาวางเพื่อแก้ไข หรือกดเช็กอัปเดต</div>
           </div>
         </div>
-        <div id="install-log" class="sub" style="color:#4ade80;margin-bottom:12px;"></div>
+        <div class="top-actions">
+          <button id="check-update-btn" class="btn-glass">🔄 เช็กอัปเดต</button>
+          <button id="open-setup" class="btn-glass">⚙️ ตั้งค่าระบบ</button>
+        </div>
+      </header>
+
+      <main id="chat-box">
+        <div class="msg bot welcome-card">
+          <div class="welcome-title">✦ พร้อมสร้างสรรค์ภาพของคุณแล้ว</div>
+          <div class="welcome-sub">ลากรูปภาพ (.png, .jpg, .webp) เข้ามาวางในหน้านี้ แล้วพิมพ์คำสั่งภาษาไทยเพื่อแก้ไขได้ทันที</div>
+        </div>
+      </main>
+
+      <div class="composer-wrap">
+        <div id="preview-bar" class="preview-bar hidden">
+          <img id="preview-img" src="" alt="preview" />
+          <div class="preview-meta">
+            <span class="preview-tag">ภาพต้นฉบับ</span>
+            <span id="preview-name"></span>
+          </div>
+          <button id="clear-img" class="icon-close" title="ลบรูป">✕</button>
+        </div>
+
+        <footer class="composer">
+          <input
+            id="prompt-input"
+            type="text"
+            placeholder="พิมพ์คำสั่งภาษาไทย เช่น เปลี่ยนเสื้อเป็นแจ็กเก็ตหนังสีดำ แสงนีออนตอนกลางคืน..."
+          />
+          <button id="send-btn" class="btn-send">ส่งคำสั่ง ✦</button>
+          <button id="stop-btn" class="btn-stop hidden">⏹ หยุด</button>
+        </footer>
+      </div>
+    </div>
+
+    <div id="setup-modal" class="modal hidden">
+      <div class="modal-card modal-wide">
+        <h2>⚙️ ตั้งค่าระบบ (Local Standalone)</h2>
+        <div id="setup-status" class="status-box">กำลังตรวจสอบ...</div>
+        <div class="token-section">
+          <div class="sub-label">GitHub Token (ใส่เฉพาะถ้า Repo เป็น Private — ถ้า Public เว้นว่างได้)</div>
+          <div class="token-row">
+            <input id="token-input" type="password" placeholder="ghp_xxxxxxxxxxxx" />
+            <button id="save-token-btn" class="btn-glass">บันทึก</button>
+          </div>
+        </div>
+        <div id="install-log" class="install-log"></div>
         <div class="modal-actions">
-          <button id="close-setup" class="btn-sec">ปิด</button>
+          <button id="close-setup" class="btn-glass">ปิด</button>
           <button id="install-btn" class="btn-pri">⬇️ โหลดตัวรันอัตโนมัติ</button>
         </div>
       </div>
@@ -55,14 +73,15 @@
     <div id="update-modal" class="modal hidden">
       <div class="modal-card">
         <h2 id="update-title">พบไฟล์อัปเดตเวอร์ชันใหม่</h2>
-        <p id="update-file-label"></p>
-        <p class="sub" id="update-sub">ระบบจะอัปเดตทับตัวโปรแกรมและรีสตาร์ททันที (โมเดล AI จะยังอยู่ครบ)</p>
+        <p id="update-file-label" class="update-file"></p>
+        <p class="sub-label" id="update-sub">ระบบจะอัปเดตทับตัวโปรแกรมและรีสตาร์ททันที (โมเดล AI จะยังอยู่ครบ)</p>
         <div class="modal-actions">
-          <button id="cancel-update" class="btn-sec">ยกเลิก</button>
+          <button id="cancel-update" class="btn-glass">ยกเลิก</button>
           <button id="confirm-update" class="btn-pri">อัปเดตทับและรีสตาร์ท</button>
         </div>
       </div>
     </div>
+
     <script src="main.js"></script>
   </body>
 </html>
