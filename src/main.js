@@ -10,6 +10,9 @@ window.addEventListener("DOMContentLoaded", () => {
   const promptInput = document.getElementById("prompt-input");
   const sendBtn = document.getElementById("send-btn");
   const stopBtn = document.getElementById("stop-btn");
+  const cfgSelect = document.getElementById("cfg-select");
+  const stepsSelect = document.getElementById("steps-select");
+  const sizeSelect = document.getElementById("size-select");
   const previewBar = document.getElementById("preview-bar");
   const previewImg = document.getElementById("preview-img");
   const previewName = document.getElementById("preview-name");
@@ -239,13 +242,23 @@ window.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    const cfgScale = parseFloat(cfgSelect?.value || "3.5");
+    const steps = parseInt(stepsSelect?.value || "8", 10);
+    const size = parseInt(sizeSelect?.value || "512", 10);
+
     addMessage(prompt, "user", selectedImagePreview);
     if (promptInput) promptInput.value = "";
     activeGenUI = createGeneratingMessage();
     setGeneratingState(true);
 
     try {
-      const res = await callBackend("edit_image", { imagePath: selectedImagePath, userPrompt: prompt });
+      const res = await callBackend("edit_image", {
+        imagePath: selectedImagePath,
+        userPrompt: prompt,
+        cfgScale,
+        steps,
+        size,
+      });
       const statusMsg = activeGenUI.container;
       activeGenUI = null;
       statusMsg.innerHTML = "";
@@ -258,7 +271,7 @@ window.addEventListener("DOMContentLoaded", () => {
       const caption = document.createElement("div");
       caption.style.fontSize = "12px";
       caption.style.color = "#9ca3af";
-      caption.textContent = `Prompt: ${res.english_prompt}`;
+      caption.textContent = `Prompt: ${res.english_prompt} (CFG ${cfgScale} • ${steps} Steps • ${size}px)`;
       statusMsg.appendChild(caption);
 
       const actions = document.createElement("div");
