@@ -226,52 +226,52 @@ async fn download_github_asset(repo: &str, patterns: &[&[&str]], out_dir: &Path)
         .build()
         .map_err(|e| e.to_string())?;
 
-    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
-    let release: Value = client
-        .get(&api_url)
+    // ดึง 10 Release ล่าสุด เผื่อ Release ใหม่สุดยังคอมไพล์ไฟล์ Linux ไม่เสร็จ
+    let api_url = format!("https://api.github.com/repos/{}/releases?per_page=10", repo);
+    let mut req = client.get(&api_url);
+    if let Some(t) = read_saved_token() {
+        req = req.header(AUTHORIZATION, format!("Bearer {}", t));
+    }
+
+    let res = req
         .send()
         .await
-        .map_err(|e| format!("เช็กเวอร์ชัน {} ไม่ได้: {}", repo, e))?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("เช็กเวอร์ชัน {} ไม่ได้: {}", repo, e))?;
+    if !res.status().is_success() {
+        return Err(format!("เช็กเวอร์ชัน {} ไม่ได้ (HTTP {})", repo, res.status()));
+    }
 
-    let assets = release["assets"].as_array().ok_or("ไม่พบไฟล์ดาวน์โหลดใน Release")?;
-    let mut matched = None;
-    for keys in patterns {
-        if let Some(a) = assets.iter().find(|a| {
-            let name = a["name"].as_str().unwrap_or("").to_lowercase();
-            let is_archive = name.ends_with(".zip")
-                || name.ends_with(".tar.gz")
-                || name.ends_with(".tgz")
-                || name.ends_with(".tar.xz");
-            let is_other_arch = name.contains("arm64")
-                || name.contains("aarch64")
-                || name.contains("s390x")
-                || name.contains("riscv")
-                || name.contains("ppc64");
-            is_archive && !is_other_arch && keys.iter().all(|k| name.contains(k))
-        }) {
-            matched = Some(a);
-            break;
+    let releases: Value = res.json().await.map_err(|e| e.to_string())?;
+    let release_list = releases.as_array().ok_or("ไม่พบรายการ Release")?;
+
+    let mut matched: Option<(&str, &str)> = None;
+    'outer: for rel in release_list {
+        let Some(assets) = rel["assets"].as_array() else { continue };
+        for keys in patterns {
+            if let Some(a) = assets.iter().find(|a| {
+                let name = a["name"].as_str().unwrap_or("").to_lowercase();
+                let is_archive = name.ends_with(".zip")
+                    || name.ends_with(".tar.gz")
+                    || name.ends_with(".tgz")
+                    || name.ends_with(".tar.xz");
+                let is_other_arch = name.contains("arm64")
+                    || name.contains("aarch64")
+                    || name.contains("s390x")
+                    || name.contains("riscv")
+                    || name.contains("ppc64");
+                is_archive && !is_other_arch && keys.iter().all(|k| name.contains(k))
+            }) {
+                if let (Some(n), Some(u)) = (a["name"].as_str(), a["browser_download_url"].as_str()) {
+                    matched = Some((n, u));
+                    break 'outer;
+                }
+            }
         }
     }
 
-    let asset = matched.ok_or_else(|| {
-        let sample: Vec<&str> = assets
-            .iter()
-            .filter_map(|a| a["name"].as_str())
-            .filter(|n| {
-                let l = n.to_lowercase();
-                l.contains("linux") || l.contains("ubuntu")
-            })
-            .take(5)
-            .collect();
-        format!("ไม่พบไฟล์ Linux ที่รองรับของ {} (ไฟล์ที่พบ: {:?})", repo, sample)
+    let (name, dl_url) = matched.ok_or_else(|| {
+        format!("ไม่พบไฟล์ Linux ที่รองรับใน 10 Release ล่าสุดของ {}", repo)
     })?;
-
-    let name = asset["name"].as_str().unwrap_or("archive.zip");
-    let dl_url = asset["browser_download_url"].as_str().ok_or("ไม่พบลิงก์ดาวน์โหลด")?;
 
     let bytes = client
         .get(dl_url)
